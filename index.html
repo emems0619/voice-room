@@ -11,12 +11,14 @@
   h1{font-size:22px;margin:8px 0 16px}
   h2{font-size:16px;margin:20px 0 8px}
   input{width:100%;padding:13px;font-size:17px;border:1px solid #ccc;border-radius:10px}
+  input[type=checkbox]{width:20px;height:20px;padding:0;vertical-align:middle}
   button{padding:13px 16px;font-size:17px;border:0;border-radius:10px;background:#eee;color:#222}
   .main{background:#ffd633;font-weight:700}
   .stop{background:#e5484d;color:#fff;font-weight:700}
   .wide{width:100%;margin-top:8px}
   .row{display:flex;gap:8px;margin-top:8px}
   .row>input,.row>.grow{flex:1;min-width:0}
+  .opt{display:flex;gap:16px;flex-wrap:wrap;margin-top:10px}
   ul{list-style:none;padding:0;margin:0}
   li{margin-top:8px}
   #log{background:#fff;border:1px solid #ddd;border-radius:10px;padding:10px;height:240px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
@@ -41,8 +43,13 @@
     <h1 id="roomTitle"></h1>
     <input id="myName" maxlength="12" placeholder="내 이름">
     <button id="inviteBtn" class="wide">초대 주소 복사</button>
+    <button id="aiInviteBtn" class="wide">AI 부르기 주소 복사</button>
     <button id="callBtn" class="main wide">통화 시작</button>
     <button id="soundBtn" class="main wide" hidden>눌러서 소리 켜기</button>
+    <div id="voiceOpts" class="opt">
+      <label><input id="sttOn" type="checkbox" checked> 말 받아쓰기</label>
+      <label><input id="ttsOn" type="checkbox" checked> AI 대답 소리로 읽기</label>
+    </div>
     <div id="status"></div>
 
     <h2>참가자</h2>
@@ -51,17 +58,19 @@
     <h2>대화</h2>
     <div id="log"></div>
     <div class="row">
-      <input id="msg" maxlength="500" placeholder="글로 말하기 (음성 받아쓰기는 2단계)">
+      <input id="msg" maxlength="500" placeholder="글로 말하기">
       <button id="sendBtn">보내기</button>
     </div>
-    <button id="askBtn" class="main wide">대답해</button>
 
-    <h2>인공지능 열쇠 (선택)</h2>
-    <div class="row">
-      <input id="apiKey" type="password" autocomplete="off" placeholder="제미나이 열쇠">
-      <button id="keyBtn">저장</button>
+    <div id="aiTools">
+      <button id="askBtn" class="main wide">대답해</button>
+      <h2>인공지능 열쇠 (선택)</h2>
+      <div class="row">
+        <input id="apiKey" type="password" autocomplete="off" placeholder="제미나이 열쇠">
+        <button id="keyBtn">저장</button>
+      </div>
+      <small>이 폰에만 저장됩니다. '대답해'를 누를 때 대화 내용이 구글로 전송됩니다.</small>
     </div>
-    <small>이 폰에만 저장됩니다. '대답해'를 누를 때 대화 내용이 구글로 전송됩니다.</small>
   </section>
   <div id="audios"></div>
 </main>
@@ -81,16 +90,19 @@ const store = {
 const params = new URLSearchParams(location.search);
 const roomId = (params.get('r') || '').replace(/[^a-z0-9]/g, '').slice(0, 20);
 const roomName = (params.get('n') || '통화방').slice(0, 20);
+const aiMode = params.has('ai');                       // AI 참여 모드 (마이크 없음)
+const aiName = (params.get('ai') || 'AI').slice(0, 12);
 
 let peer = null, stream = null, mySlot = 0, timer = null, wake = null;
-let joining = false, session = 0;
-const peers = new Map();   // 상대 id -> {conn, call, audio, name, seen, open}
+let inCall = false, joining = false, session = 0;
+const peers = new Map();   // 상대 id -> {conn, call, audio, name, isAi, seen, open}
 const history = [];
 
 const roomUrl = (id, name) => location.pathname + '?' + new URLSearchParams({ r: id, n: name });
-const myName = () => $('myName').value.trim() || '손님';
+const myName = () => aiMode ? aiName : ($('myName').value.trim() || '손님');
 const slotId = n => `sjcall-${roomId}-${n}`;
 const status = t => { $('status').textContent = t; };
+const hello = () => ({ type: 'hello', name: myName(), ai: aiMode });
 
 /* ---------- 첫 화면 ---------- */
 function renderRooms() {
@@ -145,8 +157,12 @@ function addLine(name, text, isAi) {
 function renderPeople() {
   const ul = $('people');
   ul.textContent = '';
-  if (!stream) { ul.textContent = '통화를 시작하면 보입니다.'; return; }
-  const names = [`${myName()} (나)`, ...[...peers.values()].filter(p => p.open).map(p => p.name)];
+  if (!inCall) { ul.textContent = '통화를 시작하면 보입니다.'; return; }
+  const label = (name, isAi) => isAi ? `${name} (AI)` : name;
+  const names = [
+    `${label(myName(), aiMode)} (나)`,
+    ...[...peers.values()].filter(p => p.open).map(p => label(p.name, p.isAi))
+  ];
   for (const n of names) {
     const li = document.createElement('li');
     li.textContent = '● ' + n;
@@ -156,6 +172,93 @@ function renderPeople() {
 
 function broadcast(data) {
   for (const p of peers.values()) if (p.open) p.conn.send(data);
+}
+
+/* ---------- 소리로 읽기 ---------- */
+const synth = window.speechSynthesis;
+let speaking = false, speakWatch = null, speakUntil = 0;
+
+function speak(text) {
+  if (aiMode || !synth || !$('ttsOn').checked) return;
+  speaking = true;
+  stopRec();                       // 읽는 소리를 다시 받아쓰지 않도록
+  speakUntil = Math.max(speakUntil, Date.now()) + text.length * 300 + 3000;
+  // 긴 글은 중간에 끊기는 브라우저가 있어 나눠 읽는다
+  for (const part of text.match(/[^.!?。\n]{1,120}[.!?。]?/g) || []) {
+    const u = new SpeechSynthesisUtterance(part);
+    u.lang = 'ko-KR';
+    synth.speak(u);
+  }
+  clearInterval(speakWatch);
+  speakWatch = setInterval(() => {
+    if (Date.now() > speakUntil) synth.cancel();
+    else if (synth.speaking || synth.pending) return;
+    endSpeak();
+  }, 700);
+}
+
+function endSpeak() {
+  clearInterval(speakWatch);
+  speaking = false;
+  speakUntil = 0;
+  recTimer = setTimeout(startRec, 500);
+}
+
+function stopSpeak() {
+  synth && synth.cancel();
+  endSpeak();
+}
+
+// 아이폰 등은 화면을 한 번 눌러야 읽기가 허용된다
+function unlockSpeech() {
+  if (synth && !aiMode && !speaking) synth.speak(new SpeechSynthesisUtterance(''));
+}
+
+/* ---------- 받아쓰기 ---------- */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, recTimer = null, lastText = '', lastAt = 0;
+
+function startRec() {
+  clearTimeout(recTimer);
+  if (!SR || aiMode || rec || speaking || !stream || !peer || !peer.open || !$('sttOn').checked) return;
+  const r = new SR();
+  rec = r;
+  r.lang = 'ko-KR';
+  r.continuous = true;
+  r.interimResults = false;
+  r.onresult = e => {
+    if (rec !== r || speaking) return;
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (!e.results[i].isFinal) continue;
+      const text = e.results[i][0].transcript.trim().slice(0, 500);
+      if (!text || (text === lastText && Date.now() - lastAt < 2000)) continue;
+      lastText = text;
+      lastAt = Date.now();
+      addLine(myName(), text);
+      broadcast({ type: 'chat', text });
+    }
+  };
+  r.onerror = e => {
+    if (rec !== r) return;
+    if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(e.error)) {
+      $('sttOn').checked = false;
+      status('이 폰에서는 받아쓰기를 쓸 수 없습니다: ' + e.error);
+    }
+  };
+  r.onend = () => {                // 끊기면 다시 시작
+    if (rec !== r) return;
+    rec = null;
+    recTimer = setTimeout(startRec, 800);
+  };
+  try { r.start(); }
+  catch { rec = null; recTimer = setTimeout(startRec, 1500); }
+}
+
+function stopRec() {
+  clearTimeout(recTimer);
+  const r = rec;
+  rec = null;
+  try { r && r.abort(); } catch {}
 }
 
 /* ---------- 통화 ---------- */
@@ -185,22 +288,26 @@ function attachCall(p, call) {
 function setupConn(conn, iDialed) {
   const id = conn.peer;
   if (peers.has(id)) drop(id);
-  const p = { conn, call: null, audio: null, name: '손님', seen: Date.now(), open: false };
+  const p = { conn, call: null, audio: null, name: '손님', isAi: false, seen: Date.now(), open: false };
   peers.set(id, p);
   conn.on('open', () => {
     if (peers.get(id) !== p) return;
     p.open = true;
     p.seen = Date.now();
-    conn.send({ type: 'hello', name: myName() });
-    if (iDialed) attachCall(p, peer.call(id, stream));
+    conn.send(hello());
+    if (iDialed && stream) attachCall(p, peer.call(id, stream));
     renderPeople();
   });
   conn.on('data', d => {
     if (peers.get(id) !== p || !d || typeof d !== 'object') return;
     p.seen = Date.now();
-    if (d.type === 'hello') { p.name = String(d.name).slice(0, 12); renderPeople(); }
+    if (d.type === 'hello') { p.name = String(d.name).slice(0, 12); p.isAi = !!d.ai; renderPeople(); }
     if (d.type === 'chat') addLine(p.name, String(d.text).slice(0, 500));
-    if (d.type === 'ai') addLine('AI', String(d.text).slice(0, 2000), true);
+    if (d.type === 'ai') {
+      const text = String(d.text).slice(0, 2000);
+      addLine(p.isAi ? p.name : 'AI', text, true);
+      speak(text);
+    }
     if (d.type === 'bye') drop(id);
   });
   conn.on('close', () => { if (peers.get(id) === p) drop(id); });
@@ -230,15 +337,16 @@ function claimSlot(n, mySession) {
     if (mySession !== session) { p.destroy(); return; }
     mySlot = n;
     joining = false;
-    status('통화 중입니다.');
+    status(aiMode ? 'AI로 참여 중입니다.' : SR ? '통화 중입니다.' : '통화 중입니다. (이 브라우저는 받아쓰기를 지원하지 않습니다)');
     if (!timer) timer = setInterval(tick, 3000);
     tick();
     renderPeople();
+    startRec();
   });
   p.on('connection', conn => setupConn(conn, false));
   p.on('call', call => {
     const entry = peers.get(call.peer);
-    if (!entry) { call.close(); return; }
+    if (!entry || !stream) { call.close(); return; }
     call.answer(stream);
     attachCall(entry, call);
   });
@@ -258,35 +366,42 @@ function claimSlot(n, mySession) {
 }
 
 async function startCall() {
-  if (stream || joining) return;
+  if (inCall || joining) return;
   if (typeof Peer === 'undefined') return status('통화 기능을 불러오지 못했습니다. 인터넷 확인 후 새로고침해 주세요.');
-  if (!navigator.mediaDevices) return status('https 주소로 열어야 통화할 수 있습니다.');
-  const name = $('myName').value.trim();
-  if (!name) { $('myName').focus(); return status('내 이름을 먼저 넣어 주세요.'); }
-  store.set('myName', name);
-  joining = true;
+  if (!aiMode) {
+    if (!navigator.mediaDevices) return status('https 주소로 열어야 통화할 수 있습니다.');
+    const name = $('myName').value.trim();
+    if (!name) { $('myName').focus(); return status('내 이름을 먼저 넣어 주세요.'); }
+    store.set('myName', name);
+  }
+  inCall = joining = true;
   const mySession = ++session;
   $('callBtn').textContent = '통화 끝';
   $('callBtn').className = 'stop wide';
   status('연결 중…');
-  try {
-    const s = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true }
-    });
-    if (mySession !== session) { s.getTracks().forEach(t => t.stop()); return; }
-    stream = s;
-  } catch {
-    stopCall();
-    return status('마이크를 쓸 수 없습니다. 브라우저에서 마이크를 허용해 주세요.');
+  if (!aiMode) {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true }
+      });
+      if (mySession !== session) { s.getTracks().forEach(t => t.stop()); return; }
+      stream = s;
+    } catch {
+      if (mySession !== session) return;
+      stopCall();
+      return status('마이크를 쓸 수 없습니다. 브라우저에서 마이크를 허용해 주세요.');
+    }
+    keepAwake();
   }
-  keepAwake();
   renderPeople();
   claimSlot(1, mySession);
 }
 
 function stopCall() {
   session++;
-  joining = false;
+  inCall = joining = false;
+  stopRec();
+  stopSpeak();
   broadcast({ type: 'bye' });
   clearInterval(timer);
   timer = null;
@@ -313,6 +428,7 @@ async function askAi() {
   const key = store.get('apiKey', '');
   if (!key) return status('열쇠가 없어 대답할 수 없습니다. 아래에 제미나이 열쇠를 저장해 주세요.');
   if (!history.length) return status('아직 나눈 대화가 없습니다.');
+  unlockSpeech();
   $('askBtn').disabled = true;
   status('AI가 생각 중…');
   try {
@@ -330,6 +446,7 @@ async function askAi() {
     if (!text) throw new Error('빈 대답');
     addLine('AI', text, true);
     broadcast({ type: 'ai', text });
+    speak(text);
     status('');
   } catch (e) {
     status('AI 오류: ' + e.message);
@@ -342,9 +459,20 @@ async function askAi() {
 function send() {
   const text = $('msg').value.trim();
   if (!text) return;
-  addLine(myName(), text);
-  broadcast({ type: 'chat', text });
+  if (aiMode) {
+    if (![...peers.values()].some(p => p.open)) return status('아직 연결된 사람이 없습니다. 잠시 후 다시 보내 주세요.');
+    addLine(myName(), text, true);
+    broadcast({ type: 'ai', text });
+  } else {
+    addLine(myName(), text);
+    broadcast({ type: 'chat', text });
+  }
   $('msg').value = '';
+}
+
+async function copyUrl(url, done) {
+  try { await navigator.clipboard.writeText(url); status(done); }
+  catch { prompt('이 주소를 길게 눌러 복사하세요', url); }
 }
 
 async function init() {
@@ -357,34 +485,56 @@ async function init() {
   $('room').hidden = false;
   $('roomTitle').textContent = roomName;
   document.title = roomName;          // 홈 화면 아이콘 이름이 된다
-  saveRoom(roomId, roomName);
-  $('myName').value = store.get('myName', '');
-  $('apiKey').value = store.get('apiKey', '');
+  if (aiMode) {
+    $('myName').value = aiName;
+    $('myName').readOnly = true;
+    $('voiceOpts').hidden = true;
+    $('aiTools').hidden = true;
+    $('msg').maxLength = 2000;
+  } else {
+    saveRoom(roomId, roomName);
+    $('myName').value = store.get('myName', '');
+    $('apiKey').value = store.get('apiKey', '');
+  }
   renderPeople();
 
   $('myName').onchange = () => {
+    if (aiMode) return;
     store.set('myName', $('myName').value.trim());
-    broadcast({ type: 'hello', name: myName() });
+    broadcast(hello());
     renderPeople();
   };
   $('backBtn').onclick = () => { stopCall(); location.href = location.pathname; };
-  $('callBtn').onclick = () => (stream || joining) ? stopCall() : startCall();
+  $('callBtn').onclick = () => {
+    if (inCall || joining) return stopCall();
+    unlockSpeech();
+    startCall();
+  };
   $('soundBtn').onclick = () => {
     for (const a of $('audios').children) a.play().catch(() => {});
+    unlockSpeech();
     $('soundBtn').hidden = true;
   };
-  $('inviteBtn').onclick = async () => {
-    const url = new URL(roomUrl(roomId, roomName), location.href).href;
-    try { await navigator.clipboard.writeText(url); status('복사했습니다. 카톡에 붙여 넣으세요.'); }
-    catch { prompt('이 주소를 길게 눌러 복사하세요', url); }
+  $('sttOn').onchange = () => $('sttOn').checked ? startRec() : stopRec();
+  $('ttsOn').onchange = () => $('ttsOn').checked ? unlockSpeech() : stopSpeak();
+  document.addEventListener('click', unlockSpeech, { once: true });
+
+  const inviteUrl = () => new URL(roomUrl(roomId, roomName), location.href);
+  $('inviteBtn').onclick = () => copyUrl(inviteUrl().href, '복사했습니다. 카톡에 붙여 넣으세요.');
+  $('aiInviteBtn').onclick = () => {
+    const url = inviteUrl();
+    url.searchParams.set('ai', '피클');
+    copyUrl(url.href, 'AI 부르기 주소를 복사했습니다.');
   };
   $('sendBtn').onclick = send;
   $('msg').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) send(); };
   $('askBtn').onclick = askAi;
   $('keyBtn').onclick = () => { store.set('apiKey', $('apiKey').value.trim()); status('열쇠를 저장했습니다.'); };
 
-  addEventListener('pagehide', () => { if (stream || joining) stopCall(); });
+  addEventListener('pagehide', () => { if (inCall || joining) stopCall(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && stream) keepAwake(); });
+
+  if (aiMode) return startCall();     // AI는 마이크 없이 바로 참여
 
   // 이름이 있고 마이크를 이미 허용했으면, 들어오자마자 통화 시작
   try {
