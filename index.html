@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>우리 통화방</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,sans-serif;background:#fff8e7;color:#222}
+  main{max-width:520px;margin:0 auto;padding:16px}
+  h1{font-size:22px;margin:8px 0 16px}
+  h2{font-size:16px;margin:20px 0 8px}
+  input{width:100%;padding:13px;font-size:17px;border:1px solid #ccc;border-radius:10px}
+  button{padding:13px 16px;font-size:17px;border:0;border-radius:10px;background:#eee;color:#222}
+  .main{background:#ffd633;font-weight:700}
+  .stop{background:#e5484d;color:#fff;font-weight:700}
+  .wide{width:100%;margin-top:8px}
+  .row{display:flex;gap:8px;margin-top:8px}
+  .row>input,.row>.grow{flex:1;min-width:0}
+  ul{list-style:none;padding:0;margin:0}
+  li{margin-top:8px}
+  #log{background:#fff;border:1px solid #ddd;border-radius:10px;padding:10px;height:240px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+  #log div{margin-bottom:6px}
+  .ai{color:#1456b8}
+  #status{min-height:22px;color:#8a5a00;margin-top:8px}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <section id="home" hidden>
+    <h1>우리 통화방</h1>
+    <input id="newName" maxlength="20" placeholder="방 이름 (예: 우리 가족)">
+    <button id="createBtn" class="main wide">방 만들기</button>
+    <h2>만든 방 · 들어간 방</h2>
+    <ul id="roomList"></ul>
+  </section>
+
+  <section id="room" hidden>
+    <button id="backBtn">← 방 목록</button>
+    <h1 id="roomTitle"></h1>
+    <input id="myName" maxlength="12" placeholder="내 이름">
+    <button id="inviteBtn" class="wide">초대 주소 복사</button>
+    <button id="callBtn" class="main wide">통화 시작</button>
+    <button id="soundBtn" class="main wide" hidden>눌러서 소리 켜기</button>
+    <div id="status"></div>
+
+    <h2>참가자</h2>
+    <ul id="people"></ul>
+
+    <h2>대화</h2>
+    <div id="log"></div>
+    <div class="row">
+      <input id="msg" maxlength="500" placeholder="글로 말하기 (음성 받아쓰기는 2단계)">
+      <button id="sendBtn">보내기</button>
+    </div>
+    <button id="askBtn" class="main wide">대답해</button>
+
+    <h2>인공지능 열쇠 (선택)</h2>
+    <div class="row">
+      <input id="apiKey" type="password" autocomplete="off" placeholder="제미나이 열쇠">
+      <button id="keyBtn">저장</button>
+    </div>
+    <small>이 폰에만 저장됩니다. '대답해'를 누를 때 대화 내용이 구글로 전송됩니다.</small>
+  </section>
+  <div id="audios"></div>
+</main>
+
+<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script>
+'use strict';
+const MODEL = 'gemini-flash-latest';
+const MAX_PEOPLE = 6;
+const $ = id => document.getElementById(id);
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+
+const params = new URLSearchParams(location.search);
+const roomId = (params.get('r') || '').replace(/[^a-z0-9]/g, '').slice(0, 20);
+const roomName = (params.get('n') || '통화방').slice(0, 20);
+
+let peer = null, stream = null, mySlot = 0, timer = null, wake = null;
+let joining = false, session = 0;
+const peers = new Map();   // 상대 id -> {conn, call, audio, name, seen, open}
+const history = [];
+
+const roomUrl = (id, name) => location.pathname + '?' + new URLSearchParams({ r: id, n: name });
+const myName = () => $('myName').value.trim() || '손님';
+const slotId = n => `sjcall-${roomId}-${n}`;
+const status = t => { $('status').textContent = t; };
+
+/* ---------- 첫 화면 ---------- */
+function renderRooms() {
+  const list = $('roomList');
+  list.textContent = '';
+  const rooms = store.get('rooms', []);
+  if (!rooms.length) list.textContent = '아직 방이 없습니다.';
+  for (const r of rooms) {
+    const li = document.createElement('li');
+    li.className = 'row';
+    const go = document.createElement('button');
+    go.className = 'grow';
+    go.textContent = r.name;
+    go.onclick = () => { location.href = roomUrl(r.id, r.name); };
+    const del = document.createElement('button');
+    del.textContent = '삭제';
+    del.onclick = () => {
+      if (!confirm(`'${r.name}' 방을 목록에서 지울까요?`)) return;
+      store.set('rooms', store.get('rooms', []).filter(x => x.id !== r.id));
+      renderRooms();
+    };
+    li.append(go, del);
+    list.append(li);
+  }
+}
+
+function saveRoom(id, name) {
+  const rooms = store.get('rooms', []).filter(x => x.id !== id);
+  rooms.unshift({ id, name });
+  store.set('rooms', rooms);
+}
+
+$('createBtn').onclick = () => {
+  const name = $('newName').value.trim() || '통화방';
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  const id = Array.from(bytes, b => (b % 36).toString(36)).join('');
+  saveRoom(id, name);
+  location.href = roomUrl(id, name);
+};
+
+/* ---------- 화면 표시 ---------- */
+function addLine(name, text, isAi) {
+  history.push(`${name}: ${text}`);
+  if (history.length > 100) history.shift();
+  const div = document.createElement('div');
+  if (isAi) div.className = 'ai';
+  div.textContent = `${name}: ${text}`;
+  $('log').append(div);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function renderPeople() {
+  const ul = $('people');
+  ul.textContent = '';
+  if (!stream) { ul.textContent = '통화를 시작하면 보입니다.'; return; }
+  const names = [`${myName()} (나)`, ...[...peers.values()].filter(p => p.open).map(p => p.name)];
+  for (const n of names) {
+    const li = document.createElement('li');
+    li.textContent = '● ' + n;
+    ul.append(li);
+  }
+}
+
+function broadcast(data) {
+  for (const p of peers.values()) if (p.open) p.conn.send(data);
+}
+
+/* ---------- 통화 ---------- */
+function drop(id) {
+  const p = peers.get(id);
+  if (!p) return;
+  peers.delete(id);
+  try { p.call && p.call.close(); } catch {}
+  try { p.conn.close(); } catch {}
+  p.audio && p.audio.remove();
+  renderPeople();
+}
+
+function attachCall(p, call) {
+  p.call = call;
+  call.on('stream', remote => {
+    if (!p.audio) {
+      p.audio = document.createElement('audio');
+      p.audio.autoplay = true;
+      $('audios').append(p.audio);
+    }
+    p.audio.srcObject = remote;
+    p.audio.play().catch(() => { $('soundBtn').hidden = false; });
+  });
+}
+
+function setupConn(conn, iDialed) {
+  const id = conn.peer;
+  if (peers.has(id)) drop(id);
+  const p = { conn, call: null, audio: null, name: '손님', seen: Date.now(), open: false };
+  peers.set(id, p);
+  conn.on('open', () => {
+    if (peers.get(id) !== p) return;
+    p.open = true;
+    p.seen = Date.now();
+    conn.send({ type: 'hello', name: myName() });
+    if (iDialed) attachCall(p, peer.call(id, stream));
+    renderPeople();
+  });
+  conn.on('data', d => {
+    if (peers.get(id) !== p || !d || typeof d !== 'object') return;
+    p.seen = Date.now();
+    if (d.type === 'hello') { p.name = String(d.name).slice(0, 12); renderPeople(); }
+    if (d.type === 'chat') addLine(p.name, String(d.text).slice(0, 500));
+    if (d.type === 'ai') addLine('AI', String(d.text).slice(0, 2000), true);
+    if (d.type === 'bye') drop(id);
+  });
+  conn.on('close', () => { if (peers.get(id) === p) drop(id); });
+  conn.on('error', () => { if (peers.get(id) === p) drop(id); });
+}
+
+/* 규칙: 높은 번호가 낮은 번호에게 건다. 그래서 서로 동시에 거는 일이 없다. */
+function tick() {
+  const now = Date.now();
+  for (const [id, p] of peers) {
+    if (now - p.seen > (p.open ? 20000 : 8000)) drop(id);
+  }
+  broadcast({ type: 'ping' });
+  if (!peer || !peer.open) return;
+  for (let n = 1; n < mySlot; n++) {
+    const id = slotId(n);
+    if (!peers.has(id)) setupConn(peer.connect(id, { reliable: true }), true);
+  }
+}
+
+function claimSlot(n, mySession) {
+  if (mySession !== session) return;
+  if (n > MAX_PEOPLE) { stopCall(); status('방이 가득 찼습니다.'); return; }
+  const p = new Peer(slotId(n));
+  peer = p;
+  p.on('open', () => {
+    if (mySession !== session) { p.destroy(); return; }
+    mySlot = n;
+    joining = false;
+    status('통화 중입니다.');
+    if (!timer) timer = setInterval(tick, 3000);
+    tick();
+    renderPeople();
+  });
+  p.on('connection', conn => setupConn(conn, false));
+  p.on('call', call => {
+    const entry = peers.get(call.peer);
+    if (!entry) { call.close(); return; }
+    call.answer(stream);
+    attachCall(entry, call);
+  });
+  p.on('disconnected', () => {
+    setTimeout(() => { if (mySession === session && !p.destroyed && p.disconnected) p.reconnect(); }, 2000);
+  });
+  p.on('error', err => {
+    if (mySession !== session) return;
+    if (err.type === 'unavailable-id' && joining) { p.destroy(); claimSlot(n + 1, mySession); return; }
+    if (err.type === 'peer-unavailable') {
+      for (const [id, e] of peers) if (!e.open && String(err.message).endsWith(id)) drop(id);
+      return;
+    }
+    if (joining) { stopCall(); status('연결 실패: ' + err.type); }
+    else status('연결이 불안정합니다: ' + err.type);
+  });
+}
+
+async function startCall() {
+  if (stream || joining) return;
+  if (typeof Peer === 'undefined') return status('통화 기능을 불러오지 못했습니다. 인터넷 확인 후 새로고침해 주세요.');
+  if (!navigator.mediaDevices) return status('https 주소로 열어야 통화할 수 있습니다.');
+  const name = $('myName').value.trim();
+  if (!name) { $('myName').focus(); return status('내 이름을 먼저 넣어 주세요.'); }
+  store.set('myName', name);
+  joining = true;
+  const mySession = ++session;
+  $('callBtn').textContent = '통화 끝';
+  $('callBtn').className = 'stop wide';
+  status('연결 중…');
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true }
+    });
+    if (mySession !== session) { s.getTracks().forEach(t => t.stop()); return; }
+    stream = s;
+  } catch {
+    stopCall();
+    return status('마이크를 쓸 수 없습니다. 브라우저에서 마이크를 허용해 주세요.');
+  }
+  keepAwake();
+  renderPeople();
+  claimSlot(1, mySession);
+}
+
+function stopCall() {
+  session++;
+  joining = false;
+  broadcast({ type: 'bye' });
+  clearInterval(timer);
+  timer = null;
+  for (const id of [...peers.keys()]) drop(id);
+  peer && peer.destroy();
+  peer = null;
+  stream && stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  wake && wake.release().catch(() => {});
+  wake = null;
+  $('callBtn').textContent = '통화 시작';
+  $('callBtn').className = 'main wide';
+  $('soundBtn').hidden = true;
+  status('');
+  renderPeople();
+}
+
+async function keepAwake() {
+  try { wake = await navigator.wakeLock.request('screen'); } catch {}
+}
+
+/* ---------- 인공지능 ---------- */
+async function askAi() {
+  const key = store.get('apiKey', '');
+  if (!key) return status('열쇠가 없어 대답할 수 없습니다. 아래에 제미나이 열쇠를 저장해 주세요.');
+  if (!history.length) return status('아직 나눈 대화가 없습니다.');
+  $('askBtn').disabled = true;
+  status('AI가 생각 중…');
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: '너는 가족·지인 통화방의 도우미다. 대화를 보고 마지막 질문이나 화제에 한국어로 3문장 이내로 쉽게 대답해라.' }] },
+        contents: [{ role: 'user', parts: [{ text: history.join('\n') }] }]
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(res.status === 429 ? '무료 사용량을 넘었습니다. 잠시 후 다시 눌러 주세요.' : (data.error?.message || res.status));
+    const text = (data.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('').trim();
+    if (!text) throw new Error('빈 대답');
+    addLine('AI', text, true);
+    broadcast({ type: 'ai', text });
+    status('');
+  } catch (e) {
+    status('AI 오류: ' + e.message);
+  } finally {
+    $('askBtn').disabled = false;
+  }
+}
+
+/* ---------- 시작 ---------- */
+function send() {
+  const text = $('msg').value.trim();
+  if (!text) return;
+  addLine(myName(), text);
+  broadcast({ type: 'chat', text });
+  $('msg').value = '';
+}
+
+async function init() {
+  // 카카오톡 안의 브라우저는 마이크·홈 화면 추가가 어려워 바깥 브라우저로 연다
+  if (/KAKAOTALK/i.test(navigator.userAgent)) {
+    location.href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(location.href);
+  }
+  if (!roomId) { $('home').hidden = false; renderRooms(); return; }
+
+  $('room').hidden = false;
+  $('roomTitle').textContent = roomName;
+  document.title = roomName;          // 홈 화면 아이콘 이름이 된다
+  saveRoom(roomId, roomName);
+  $('myName').value = store.get('myName', '');
+  $('apiKey').value = store.get('apiKey', '');
+  renderPeople();
+
+  $('myName').onchange = () => {
+    store.set('myName', $('myName').value.trim());
+    broadcast({ type: 'hello', name: myName() });
+    renderPeople();
+  };
+  $('backBtn').onclick = () => { stopCall(); location.href = location.pathname; };
+  $('callBtn').onclick = () => (stream || joining) ? stopCall() : startCall();
+  $('soundBtn').onclick = () => {
+    for (const a of $('audios').children) a.play().catch(() => {});
+    $('soundBtn').hidden = true;
+  };
+  $('inviteBtn').onclick = async () => {
+    const url = new URL(roomUrl(roomId, roomName), location.href).href;
+    try { await navigator.clipboard.writeText(url); status('복사했습니다. 카톡에 붙여 넣으세요.'); }
+    catch { prompt('이 주소를 길게 눌러 복사하세요', url); }
+  };
+  $('sendBtn').onclick = send;
+  $('msg').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) send(); };
+  $('askBtn').onclick = askAi;
+  $('keyBtn').onclick = () => { store.set('apiKey', $('apiKey').value.trim()); status('열쇠를 저장했습니다.'); };
+
+  addEventListener('pagehide', () => { if (stream || joining) stopCall(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && stream) keepAwake(); });
+
+  // 이름이 있고 마이크를 이미 허용했으면, 들어오자마자 통화 시작
+  try {
+    const perm = await navigator.permissions.query({ name: 'microphone' });
+    if (perm.state === 'granted' && store.get('myName', '')) startCall();
+  } catch {}
+}
+init();
+</script>
+</body>
+</html>
